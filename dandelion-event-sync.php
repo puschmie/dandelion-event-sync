@@ -11,6 +11,9 @@
 * Text Domain:       dandelion-event-sync
 */
 
+if ( ! defined( 'ABSPATH' ) ) {
+    exit;
+}
 
 // Hook into admin menu to add a dashboard page
 add_action('admin_menu', 'des_event_sync_menu');
@@ -30,25 +33,16 @@ function des_event_sync_menu() {
 
 //register plugin settings
 function des_settings(){
-    register_setting('des_settings','des_dandelion_account');
+    register_setting('des_settings','des_dandelion_account', array(
+        'type'              => 'string',
+        'sanitize_callback' => 'sanitize_title',
+    ));
 }
 add_action('admin_init','des_settings');
 
-//add resize code to head
-function des_add_js_to_head(){
-    if(is_singular('event')){
-        echo '
-            <script src="//code.jquery.com/jquery-latest.js"></script>
-            <script src="//cdnjs.cloudflare.com/ajax/libs/iframe-resizer/4.2.1/iframeResizer.min.js"></script>
-            <script>
-            $(function () {
-            $(".dandelion-auto-height").iFrameResize({log: true, checkOrigin: false, heightCalculationMethod : "taggedElement"})
-            })
-            </script>
-        ';
-    }
-}
-add_action('wp_head', 'des_add_js_to_head');
+// The iframe auto-height script (jQuery 1.11 + iframe-resizer from CDNs) was removed:
+// the dandelion-auto-height class is no longer added to booking iframes, and the
+// outdated jQuery had known XSS vulnerabilities.
 
 // Function to display the dashboard page
 function des_dashboard_page() {
@@ -88,7 +82,7 @@ function des_dashboard_page() {
                 <label>Choose the event you would like to update.</label>
                 <select name="event_id" id="event_id">
                     <?php while ($events->have_posts()) : $events->the_post(); ?>
-                        <option value="<?php the_ID(); ?>"><?php the_title(); ?></option>
+                        <option value="<?php echo (int) get_the_ID(); ?>"><?php echo esc_html( get_the_title() ); ?></option>
                     <?php endwhile; ?>
                 </select>
             <?php endif; wp_reset_postdata(); ?>
@@ -96,25 +90,29 @@ function des_dashboard_page() {
         </form>
 
       <?php  
+        // phpcs:disable WordPress.Security.NonceVerification.Recommended -- display-only notices.
         if (isset($_GET['success'])) {
+            $success = absint( $_GET['success'] );
             if(isset($_GET['events_imported'])){
-                if($_GET['success'] == 1 && $_GET['events_imported']){
-                    echo '<div class="notice notice-success is-dismissible"><p>Request successful! '.$_GET['events_imported'].' events imported.</p></div>';
+                $imported = absint( $_GET['events_imported'] );
+                if($success === 1 && $imported){
+                    echo '<div class="notice notice-success is-dismissible"><p>Request successful! '.esc_html( $imported ).' events imported.</p></div>';
                 }
-                if($_GET['success'] == 1 && $_GET['events_imported']==0){
+                if($success === 1 && $imported === 0){
                     echo '<div class="notice notice-success is-dismissible"><p>No new events to import.</p></div>';
                 }
             }
-            if(isset($_GET['event_updated'])){
-                if($_GET['success']==1 && $_GET['event_updated']){
-                    echo '<div class="notice notice-success is-dismissible"><p>Request successful! '.$_GET['event_updated'].' event was updated: "'.$_GET['event_updated_title'].'"</p></div>';
-                }
+            if(isset($_GET['event_updated']) && $success === 1 && absint( $_GET['event_updated'] )){
+                // The title is looked up from the post ID instead of being taken from the URL.
+                $updated_id    = isset($_GET['event_id']) ? absint( $_GET['event_id'] ) : 0;
+                $updated_title = $updated_id ? get_the_title( $updated_id ) : '';
+                echo '<div class="notice notice-success is-dismissible"><p>Request successful! Event was updated'.( $updated_title ? ': "'.esc_html( $updated_title ).'"' : '.' ).'</p></div>';
             }
-            if(!$_GET['success']){
+            if(!$success){
                 echo '<div class="notice notice-error is-dismissible"><p>Something went wrong.</p></div>';
-    
             }
         }
+        // phpcs:enable
         
        
        ?>
@@ -143,18 +141,25 @@ add_action('admin_post_manual_import', 'des_handle_manual_import');
 
 // Function to handle manual sync form submission
 function des_handle_manual_import() {
-    // Check nonce for security
-   
-    if ( wp_verify_nonce($_POST['manual_import_nonce'], 'manual_import')) {
-        
-        // Trigger manual event sync
-        $events=des_import_events();
-        wp_redirect(admin_url('admin.php?page=des_dashboard&success='.$events["success"].'&events_imported='.$events["num_posts_added"]));
-       
-    }else{
-        wp_redirect(admin_url('admin.php?page=des_dashboard&success=0'));
+    // Only administrators may trigger an import.
+    if ( ! current_user_can( 'manage_options' ) ) {
+        wp_die( esc_html__( 'You are not allowed to import events.', 'dandelion-event-sync' ), 403 );
     }
-    
+
+    $nonce = isset( $_POST['manual_import_nonce'] ) ? sanitize_text_field( wp_unslash( $_POST['manual_import_nonce'] ) ) : '';
+
+    if ( wp_verify_nonce( $nonce, 'manual_import' ) ) {
+        // Trigger manual event sync
+        $events = des_import_events();
+        wp_safe_redirect( add_query_arg( array(
+            'page'            => 'des_dashboard',
+            'success'         => $events['success'] ? 1 : 0,
+            'events_imported' => (int) $events['num_posts_added'],
+        ), admin_url( 'admin.php' ) ) );
+    } else {
+        wp_safe_redirect( admin_url( 'admin.php?page=des_dashboard&success=0' ) );
+    }
+
     exit();
 }
 
@@ -163,17 +168,27 @@ add_action('admin_post_manual_update', 'des_handle_manual_update');
 
 // Function to handle manual update form submission
 function des_handle_manual_update() {
-    // Check nonce for security
-    if (wp_verify_nonce($_POST['manual_update_nonce'], 'manual_update') && isset($_POST['event_id'])) {
-        
-        // Trigger manual event update
-        $event=des_update_event($_POST['event_id']);
-         wp_redirect(admin_url('admin.php?page=des_dashboard&success='.$event["success"].'&event_updated='.$event["post_updated"].'&event_updated_title='.$event["post_updated_title"]));
-       
-    }else{
-        wp_redirect(admin_url('admin.php?page=des_dashboard&success=0'));
+    // Only administrators may trigger an update.
+    if ( ! current_user_can( 'manage_options' ) ) {
+        wp_die( esc_html__( 'You are not allowed to update events.', 'dandelion-event-sync' ), 403 );
     }
-    
+
+    $nonce    = isset( $_POST['manual_update_nonce'] ) ? sanitize_text_field( wp_unslash( $_POST['manual_update_nonce'] ) ) : '';
+    $event_id = isset( $_POST['event_id'] ) ? absint( $_POST['event_id'] ) : 0;
+
+    if ( wp_verify_nonce( $nonce, 'manual_update' ) && $event_id && 'event' === get_post_type( $event_id ) ) {
+        // Trigger manual event update
+        $event = des_update_event( $event_id );
+        wp_safe_redirect( add_query_arg( array(
+            'page'          => 'des_dashboard',
+            'success'       => $event['success'] ? 1 : 0,
+            'event_updated' => $event['post_updated'] ? 1 : 0,
+            'event_id'      => $event_id,
+        ), admin_url( 'admin.php' ) ) );
+    } else {
+        wp_safe_redirect( admin_url( 'admin.php?page=des_dashboard&success=0' ) );
+    }
+
     exit();
 }
 
@@ -186,15 +201,20 @@ function des_add_thumbnail($url, $post_id){
     // URL to the WordPress logo
     $timeout_seconds = 5;
 
-    // Download file to temp dir
+    $url = esc_url_raw( (string) $url, array( 'http', 'https' ) );
+    if ( ! $url ) {
+        return;
+    }
+
+    // Download file to temp dir (download_url uses wp_safe_remote_get, which blocks internal hosts)
     $temp_file = download_url( $url, $timeout_seconds );
 
     if ( !is_wp_error( $temp_file ) ) {
 
-        // Array based on $_FILE as seen in PHP file uploads
+        // Array based on $_FILE as seen in PHP file uploads.
+        // No 'type' given: wp_handle_sideload checks the real file type and rejects non-images/disallowed files.
         $file = array(
-            'name'     => basename($url), // ex: wp-header-logo.png
-            'type'     => 'image/png',
+            'name'     => sanitize_file_name( basename( (string) wp_parse_url( $url, PHP_URL_PATH ) ) ),
             'tmp_name' => $temp_file,
             'error'    => 0,
             'size'     => filesize($temp_file),
@@ -218,8 +238,10 @@ function des_add_thumbnail($url, $post_id){
         $results = wp_handle_sideload( $file, $overrides );
     
         if ( !empty( $results['error'] ) ) {
-            // Insert any error handling here
-            print_r($results['error']);
+            error_log( 'Dandelion Event Sync: thumbnail import failed: ' . $results['error'] );
+            if ( file_exists( $temp_file ) ) {
+                wp_delete_file( $temp_file );
+            }
         } else {           
             
             $attachment = array(
@@ -245,7 +267,7 @@ function des_create_new_event($event){
 
     $postarr = array(
         'post_content'=>$new_post_content,
-        'post_title'=>$event['name'],
+        'post_title'=>des_clean_title($event['name']),
         'post_status'=>'publish',
         'post_type'=>'event',
     );
@@ -259,19 +281,18 @@ function des_create_new_event($event){
     //add date, location, registration link, facilitator to ACF   
 
     if(function_exists('update_field')){
-        update_field('date_time',$event["start_time"],$post);
-        update_field('location', $event["location"],$post);
+        update_field('date_time', sanitize_text_field($event["start_time"]), $post);
+        update_field('location', sanitize_text_field($event["location"]), $post);
         update_field('partner', des_make_facilitators($event["facilitators"]), $post);
-        update_field('location', $event["location"],$post);
         update_field('registration_link', des_make_booking_link($event["id"]), $post);
-        update_field('end_time', $event["end_time"],$post);
+        update_field('end_time', sanitize_text_field($event["end_time"]), $post);
     } 
 
     //process tags into project and topics
     $project_topics = des_get_project_topics($event["tags"]);
     
     //set the project if it exists
-    if($project_topics["project"]){
+    if($project_topics["project"] && function_exists('update_field')){
         update_field('project', $project_topics["project"], $post);
     }
 
@@ -284,7 +305,7 @@ function des_create_new_event($event){
 function des_make_facilitators($facilitators){
     $facilitators_string = '';
     foreach($facilitators as $fac){
-        $facilitators_string = $facilitators_string.$fac["name"].', ';
+        $facilitators_string = $facilitators_string.sanitize_text_field($fac["name"]).', ';
     }
     return $facilitators_string;
 }
@@ -313,7 +334,7 @@ function des_get_project_topics($tags){
             $project_topics["project"] = get_the_ID();
             wp_reset_postdata(); // Restore global post data
         }else{
-            $project_topics["topics"][]=$tag;
+            $project_topics["topics"][]=sanitize_text_field($tag);
         }
     }
 
@@ -324,12 +345,18 @@ function des_get_project_topics($tags){
 function des_assemble_post_content($event){
 
     $html = des_make_booking_form($event["id"]);
-    return $event["description"].$html;
+    // The description comes from an external API: allow normal post HTML only (no scripts, iframes, event handlers).
+    return wp_kses_post( (string) $event["description"] ).$html;
+}
+
+// Normalise an event title from the API (used both when creating and when matching posts).
+function des_clean_title($title){
+    return sanitize_text_field( (string) $title );
 }
 
 //function to make the booking link
 function des_make_booking_link($event_id){
-    return "https://dandelion.events/events/".$event_id.'/?ticket_form_only=1';
+    return "https://dandelion.events/events/".rawurlencode( (string) $event_id ).'/?ticket_form_only=1';
 }
 
 function des_make_booking_form($event_id){
@@ -337,7 +364,7 @@ function des_make_booking_form($event_id){
     '
     <!-- wp:html -->
         <p>
-        <iframe style="overflow: scroll; border: 0; width:100%; height: 100%; min-height: 800px;" scrolling="yes" src="'.des_make_booking_link($event_id).'"></iframe>
+        <iframe style="overflow: scroll; border: 0; width:100%; height: 100%; min-height: 800px;" scrolling="yes" src="'.esc_url( des_make_booking_link($event_id) ).'"></iframe>
         </p>
     <!-- /wp:html -->
     ';
@@ -348,16 +375,19 @@ function des_make_booking_form($event_id){
 function des_get_events(){
      // Implement logic to fetch events from the API and sync with WordPress posts
     // Use wp_remote_get or another HTTP library for API requests
-    $url = "https://dandelion.events/o/".get_option('des_dandelion_account')."/events.json";
-    $api_response = wp_remote_get($url);
-    if(!is_wp_error($api_response) && $api_response['response']['code'] === 200) {
-        $events= json_decode($api_response['body'], true); 
-       
-        return $events; 
-    }if(is_wp_error($api_response)){
-        error_log('API Request failed: '.$api_response);
+    $url = "https://dandelion.events/o/".rawurlencode( (string) get_option('des_dandelion_account') )."/events.json";
+    $api_response = wp_safe_remote_get($url);
+    if(!is_wp_error($api_response) && wp_remote_retrieve_response_code($api_response) === 200) {
+        $events = json_decode(wp_remote_retrieve_body($api_response), true);
+
+        return is_array($events) ? $events : array();
+    }
+    if(is_wp_error($api_response)){
+        error_log('Dandelion Event Sync: API request failed: '.$api_response->get_error_message());
         return $api_response;
     }
+    error_log('Dandelion Event Sync: API returned HTTP '.wp_remote_retrieve_response_code($api_response));
+    return array();
 }
 
 // Function to import events
@@ -373,7 +403,7 @@ function des_import_events() {
         
     if (!empty($events) && is_array($events)) {
         foreach ($events as $event) {
-            $title=$event['name'];
+            $title=des_clean_title($event['name']);
             // Implement logic to check if the event already exists in WordPress
             // If not, create a new post using wp_insert_post and set post meta as needed
             $post = get_page_by_title($title, OBJECT, 'event');
@@ -386,8 +416,8 @@ function des_import_events() {
         }
         $feedback["success"]=true;
     }if(is_wp_error($events)){
-        $feedback["error"]=$events;
-        error_log('Error retrieving data: ' . $response->get_error_message());
+        $feedback["error"]=$events->get_error_message();
+        error_log('Dandelion Event Sync: error retrieving data: ' . $events->get_error_message());
     }
    
     return $feedback;
@@ -402,12 +432,25 @@ function des_update_event($post_id){
         "post_updated_title"=>  '', 
         "error"             =>  ''
     );
+    // The event fields are ACF fields; without ACF there is nothing to update.
+    if ( ! function_exists( 'get_fields' ) || ! function_exists( 'update_field' ) ) {
+        $feedback['error'] = 'Advanced Custom Fields is not active.';
+        return $feedback;
+    }
+
     $post = get_post($post_id);
+    if ( ! $post || 'event' !== $post->post_type ) {
+        return $feedback;
+    }
+
     $events = des_get_events();
+    if ( is_wp_error( $events ) || ! is_array( $events ) ) {
+        return $feedback;
+    }
 
     //find the event that matches the title of the selected post
     foreach ($events as $event) {
-        $title=$event['name'];
+        $title=des_clean_title($event['name']);
         // Implement logic to check if the event already exists in WordPress
         // If it does, update it        
         if ($post->post_title==$title){
@@ -424,12 +467,12 @@ function des_update_event($post_id){
 
             //assemble new acf fields array
             $new_fields= array(
-                    "date_time"=> $event["start_time"],
-                    "location" => $event["location"],
+                    "date_time"=> sanitize_text_field($event["start_time"]),
+                    "location" => sanitize_text_field($event["location"]),
                     "partner" => des_make_facilitators($event["facilitators"]),
                     "project" => $project_topics["project"],
                     "registration_link" => des_make_booking_link($event["id"]),
-                    "end_time" => $event["end_time"]
+                    "end_time" => sanitize_text_field($event["end_time"])
             );
 
             //get exisiting acf fields
@@ -438,7 +481,7 @@ function des_update_event($post_id){
             //update existing acf fields if they don't match the values in the new acf fields array
             if($existing_acf_fields){
                     foreach($new_fields as $field_name => $field_value){
-                        if(!$existing_acf_fields[$field_name] || $existing_acf_fields[$field_name] != $field_value){
+                        if(empty($existing_acf_fields[$field_name]) || $existing_acf_fields[$field_name] != $field_value){
                             update_field($field_name, $new_fields[$field_name], $post->ID);
                         }
                     }
@@ -460,9 +503,7 @@ function des_update_event($post_id){
                 
                     // Compare the filename of the post thumbnail with the slug from the API image URL
                     if ($thumbnail_filename !== $dandelion_image_slug) {
-                    des_add_thumbnail($event["image"], $post->ID);
-                    } else {
-                        echo 'The filename does not match the slug.';
+                        des_add_thumbnail($event["image"], $post->ID);
                     }
                 }else{
                     des_add_thumbnail($event["image"], $post->ID);
